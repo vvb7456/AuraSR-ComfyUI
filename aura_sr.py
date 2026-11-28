@@ -4,7 +4,7 @@
 # https://mingukkang.github.io/GigaGAN/
 from math import log2, ceil
 from functools import partial
-from typing import Any, Optional, List, Iterable
+from typing import Any, Callable, Optional, List, Iterable, Union
 
 import torch
 from torchvision import transforms
@@ -14,7 +14,6 @@ import torch.nn.functional as F
 
 from einops import rearrange, repeat, reduce
 from einops.layers.torch import Rearrange
-from torchvision.utils import save_image
 import math
 
 
@@ -231,10 +230,11 @@ class Block(nn.Module):
 
 class ResnetBlock(nn.Module):
     def __init__(
-        self, dim, dim_out, *, groups=8, num_conv_kernels=0, style_dims: List = []
+        self, dim, dim_out, *, groups=8, num_conv_kernels=0, style_dims: Optional[List] = None
     ):
         super().__init__()
-        style_dims.extend([dim, num_conv_kernels, dim_out, num_conv_kernels])
+        if style_dims is not None:
+            style_dims.extend([dim, num_conv_kernels, dim_out, num_conv_kernels])
 
         self.block1 = Block(
             dim, dim_out, groups=groups, num_conv_kernels=num_conv_kernels
@@ -393,11 +393,14 @@ class EqualLinear(nn.Module):
         self.weight = nn.Parameter(torch.randn(dim_out, dim))
         if bias:
             self.bias = nn.Parameter(torch.zeros(dim_out))
+        else:
+            self.register_parameter("bias", None)
 
         self.lr_mul = lr_mul
 
     def forward(self, input):
-        return F.linear(input, self.weight * self.lr_mul, bias=self.bias * self.lr_mul)
+        bias = self.bias * self.lr_mul if self.bias is not None else None
+        return F.linear(input, self.weight * self.lr_mul, bias=bias)
 
 
 class StyleGanNetwork(nn.Module):
@@ -621,6 +624,10 @@ class UnetUpsampler(torch.nn.Module):
         return next(self.parameters()).device
 
     @property
+    def dtype(self):
+        return next(self.parameters()).dtype
+
+    @property
     def total_params(self):
         return sum([p.numel() for p in self.parameters()])
 
@@ -654,7 +661,9 @@ class UnetUpsampler(torch.nn.Module):
             noise = default(
                 noise,
                 torch.randn(
-                    (batch_size, self.style_network.dim_in), device=self.device
+                    (batch_size, self.style_network.dim_in),
+                    device=self.device,
+                    dtype=self.dtype,
                 ),
             )
             styles = self.style_network(noise, global_text_tokens)
@@ -768,8 +777,20 @@ def merge_tiles(tiles, h_chunks, w_chunks, chunk_size=64):
 
     return merged
 
+def _pad_image(image_tensor: torch.Tensor, pad: tuple[int, int, int, int]) -> torch.Tensor:
+    pad_left, pad_right, pad_top, pad_bottom = pad
+    h, w = image_tensor.shape[-2], image_tensor.shape[-1]
+    # PyTorch reflect padding requires each pad size to be strictly smaller than its dimension.
+    mode = (
+        "reflect"
+        if (pad_left < w and pad_right < w and pad_top < h and pad_bottom < h)
+        else "replicate"
+    )
+    return F.pad(image_tensor, pad, mode=mode)
+
+
 class AuraSR:
-    def __init__(self, config: dict[str, Any], device: str = "cuda"):
+    def __init__(self, config: dict[str, Any], device: Union[str, torch.device] = "cuda"):
         self.upsampler = UnetUpsampler(**config).to(device)
         self.input_image_size = config["input_image_size"]
 
@@ -827,9 +848,17 @@ class AuraSR:
     #    return model
 
     @torch.no_grad()
-    def upscale_4x(self, image: Image.Image, max_batch_size=8) -> Image.Image:
+    def upscale_4x(
+        self,
+        image: Image.Image,
+        max_batch_size=8,
+        check_interrupt: Optional[Callable[[], None]] = None,
+    ) -> Image.Image:
         tensor_transform = transforms.ToTensor()
         device = self.upsampler.device
+        dtype = self.upsampler.dtype
+        noise_dim = self.upsampler.style_network.dim_in
+        scale = self.upsampler.image_size // self.input_image_size
 
         image_tensor = tensor_transform(image).unsqueeze(0)
         _, _, h, w = image_tensor.shape
@@ -837,7 +866,7 @@ class AuraSR:
         pad_w = (self.input_image_size - w % self.input_image_size) % self.input_image_size
 
         # Pad the image
-        image_tensor = torch.nn.functional.pad(image_tensor, (0, pad_w, 0, pad_h), mode='reflect').squeeze(0)
+        image_tensor = _pad_image(image_tensor, (0, pad_w, 0, pad_h)).squeeze(0)
         tiles, h_chunks, w_chunks = tile_image(image_tensor, self.input_image_size)
 
         # Batch processing of tiles
@@ -846,15 +875,17 @@ class AuraSR:
         reconstructed_tiles = []
 
         for batch in batches:
-            model_input = torch.stack(batch).to(device)
+            if check_interrupt is not None:
+                check_interrupt()
+            model_input = torch.stack(batch).to(device=device, dtype=dtype)
             generator_output = self.upsampler(
                 lowres_image=model_input,
-                noise=torch.randn(model_input.shape[0], 128, device=device)
+                noise=torch.randn(model_input.shape[0], noise_dim, device=device, dtype=dtype)
             )
-            reconstructed_tiles.extend(list(generator_output.clamp_(0, 1).detach().cpu()))
+            reconstructed_tiles.extend(list(generator_output.clamp_(0, 1).detach().float().cpu()))
 
-        merged_tensor = merge_tiles(reconstructed_tiles, h_chunks, w_chunks, self.input_image_size * 4)
-        unpadded = merged_tensor[:, :h * 4, :w * 4]
+        merged_tensor = merge_tiles(reconstructed_tiles, h_chunks, w_chunks, self.input_image_size * scale)
+        unpadded = merged_tensor[:, :h * scale, :w * scale]
 
         to_pil = transforms.ToPILImage()
         return to_pil(unpadded)
@@ -862,9 +893,18 @@ class AuraSR:
     # Tiled 4x upscaling with overlapping tiles to reduce seam artifacts
     # weights options are 'checkboard' and 'constant'
     @torch.no_grad()
-    def upscale_4x_overlapped(self, image, max_batch_size=8, weight_type='checkboard'):
+    def upscale_4x_overlapped(
+        self,
+        image,
+        max_batch_size=8,
+        weight_type='checkboard',
+        check_interrupt: Optional[Callable[[], None]] = None,
+    ):
         tensor_transform = transforms.ToTensor()
         device = self.upsampler.device
+        dtype = self.upsampler.dtype
+        noise_dim = self.upsampler.style_network.dim_in
+        scale = self.upsampler.image_size // self.input_image_size
 
         image_tensor = tensor_transform(image).unsqueeze(0)
         _, _, h, w = image_tensor.shape
@@ -878,9 +918,7 @@ class AuraSR:
         ) % self.input_image_size
 
         # Pad the image
-        image_tensor = torch.nn.functional.pad(
-            image_tensor, (0, pad_w, 0, pad_h), mode="reflect"
-        ).squeeze(0)
+        image_tensor = _pad_image(image_tensor, (0, pad_w, 0, pad_h)).squeeze(0)
 
         # Function to process tiles
         def process_tiles(tiles, h_chunks, w_chunks):
@@ -892,17 +930,19 @@ class AuraSR:
             reconstructed_tiles = []
 
             for batch in batches:
-                model_input = torch.stack(batch).to(device)
+                if check_interrupt is not None:
+                    check_interrupt()
+                model_input = torch.stack(batch).to(device=device, dtype=dtype)
                 generator_output = self.upsampler(
                     lowres_image=model_input,
-                    noise=torch.randn(model_input.shape[0], 128, device=device),
+                    noise=torch.randn(model_input.shape[0], noise_dim, device=device, dtype=dtype),
                 )
                 reconstructed_tiles.extend(
-                    list(generator_output.clamp_(0, 1).detach().cpu())
+                    list(generator_output.clamp_(0, 1).detach().float().cpu())
                 )
 
             return merge_tiles(
-                reconstructed_tiles, h_chunks, w_chunks, self.input_image_size * 4
+                reconstructed_tiles, h_chunks, w_chunks, self.input_image_size * scale
             )
 
         # First pass
@@ -911,7 +951,7 @@ class AuraSR:
 
         # Second pass with offset
         offset = self.input_image_size // 2
-        image_tensor_offset = torch.nn.functional.pad(image_tensor, (offset, offset, offset, offset), mode='reflect').squeeze(0)        
+        image_tensor_offset = _pad_image(image_tensor.unsqueeze(0), (offset, offset, offset, offset)).squeeze(0)
 
         tiles2, h_chunks2, w_chunks2 = tile_image(
             image_tensor_offset, self.input_image_size
@@ -919,11 +959,11 @@ class AuraSR:
         result2 = process_tiles(tiles2, h_chunks2, w_chunks2)
 
         # unpad 
-        offset_4x = offset * 4
-        result2_interior = result2[:, offset_4x:-offset_4x, offset_4x:-offset_4x]
+        offset_scaled = offset * scale
+        result2_interior = result2[:, offset_scaled:-offset_scaled, offset_scaled:-offset_scaled]
 
         if weight_type == 'checkboard':
-            weight_tile = create_checkerboard_weights(self.input_image_size * 4)
+            weight_tile = create_checkerboard_weights(self.input_image_size * scale)
             
             weight_shape = result2_interior.shape[1:]
             weights_1 = create_offset_weights(weight_tile, weight_shape)
@@ -939,7 +979,7 @@ class AuraSR:
             weights_1 = torch.ones_like(result2_interior) * 0.5
             weights_2 = weights_1
         else:
-            raise ValueError("weight_type should be either 'gaussian' or 'constant' but got", weight_type)
+            raise ValueError("weight_type should be either 'checkboard' or 'constant' but got", weight_type)
         
         result1 = result1 * weights_2
         result2 = result2_interior * weights_1
@@ -950,7 +990,7 @@ class AuraSR:
         )
 
         # Remove padding
-        unpadded = result1[:, : h * 4, : w * 4]
+        unpadded = result1[:, : h * scale, : w * scale]
 
         to_pil = transforms.ToPILImage()
         return to_pil(unpadded)

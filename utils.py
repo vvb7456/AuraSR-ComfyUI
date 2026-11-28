@@ -6,11 +6,18 @@ from PIL import Image
 def pil2tensor(image):
     return torch.from_numpy(np.array(image).astype(np.float32) / 255.0).unsqueeze(0)
 
+def _strip_batch_dim(arr):
+    if arr.ndim == 4 and arr.shape[0] == 1:
+        return arr[0]
+    return arr
+
 def tensor2pil(image):
-    return Image.fromarray(np.clip(255. * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
+    arr = _strip_batch_dim(image.detach().cpu().float().numpy())
+    return Image.fromarray(np.clip(255. * arr, 0, 255).astype(np.uint8))
 
 def numpy2pil(image):
-    return Image.fromarray(np.clip(255. * image.squeeze(), 0, 255).astype(np.uint8))
+    arr = _strip_batch_dim(image)
+    return Image.fromarray(np.clip(255. * arr, 0, 255).astype(np.uint8))
 
 def to_pil(image):
     if isinstance(image, Image.Image):
@@ -27,9 +34,11 @@ def has_transparency(image):
             return True
         if image.mode == "P":
             transparent = image.info.get("transparency", -1)
-            for _, index in image.getcolors():
-                if index == transparent:
-                    return True
+            colors = image.getcolors()
+            if colors is not None:
+                for _, index in colors:
+                    if index == transparent:
+                        return True
         elif image.mode == "RGBA":
             extrema = image.getextrema()
             if extrema[3][0] < 255:
@@ -65,15 +74,15 @@ def get_resized_alpha(image, transparency_mask, upscaling_factor):
                 return None
         
         if isinstance(img, torch.Tensor):
-            img = img.cpu().numpy()
+            img = img.detach().cpu().float().numpy()
         if isinstance(img, np.ndarray):
-            mode = 'RGBA' if transparency_mask is None else 'RGB'
-            img = Image.fromarray(np.clip(255. * img.squeeze(), 0, 255).astype(np.uint8), mode=mode)
+            arr = _strip_batch_dim(img)
+            img = Image.fromarray(np.clip(255. * arr, 0, 255).astype(np.uint8))
             if not img.getbbox(): # some RGB images return fully black masks with the 'Load Image' node - cannot apply masking if so
                 return None
         
         resized_alpha = img.resize((img.width * upscaling_factor, img.height * upscaling_factor)).split()[-1]
-    except:
+    except Exception:
         return None
     return resized_alpha
 

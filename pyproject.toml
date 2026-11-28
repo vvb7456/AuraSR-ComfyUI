@@ -1,11 +1,11 @@
 [project]
 name = "aurasr-comfyui"
 description = "ComfyUI implementation of AuraSR"
-version = "3.0.1"
+version = "3.0.2"
 license = { file = "LICENSE.md" }
 
 [project.urls]
-Repository = "https://github.com/GreenLandisaLie/AuraSR-ComfyUI"
+Repository = "https://github.com/vvb7456/AuraSR-ComfyUI"
 #  Used by Comfy Registry https://comfyregistry.org
 
 [tool.comfy]

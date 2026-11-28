@@ -1,6 +1,7 @@
 import os
-from pathlib import Path
 import json
+import traceback
+from pathlib import Path
 import folder_paths
 from comfy import model_management
 import comfy.utils
@@ -8,43 +9,77 @@ from .aura_sr import AuraSR
 from .utils import *
 
 
-if "aura-sr" not in folder_paths.folder_names_and_paths:
-    aurasr_folders = [p for p in os.listdir(folder_paths.models_dir) if os.path.isdir(os.path.join(folder_paths.models_dir, p)) and (p.lower() == "aura-sr" or p.lower() == "aurasr" or p.lower() == "aura_sr")]
-    aurasr_fullpath = os.path.join(folder_paths.models_dir, aurasr_folders[0]) if len(aurasr_folders) > 0 else os.path.join(folder_paths.models_dir, "Aura-SR")
-    if not os.path.isdir(aurasr_fullpath):
-        os.mkdir(aurasr_fullpath)
+def _init_aurasr_folder_paths():
+    if "aura-sr" not in folder_paths.folder_names_and_paths:
+        aurasr_folders = []
+        if os.path.isdir(folder_paths.models_dir):
+            aurasr_folders = [
+                p for p in os.listdir(folder_paths.models_dir)
+                if os.path.isdir(os.path.join(folder_paths.models_dir, p))
+                and p.lower() in ("aura-sr", "aurasr", "aura_sr")
+            ]
+        aurasr_fullpath = (
+            os.path.join(folder_paths.models_dir, aurasr_folders[0])
+            if aurasr_folders
+            else os.path.join(folder_paths.models_dir, "Aura-SR")
+        )
+        os.makedirs(aurasr_fullpath, exist_ok=True)
+        folder_paths.folder_names_and_paths["aura-sr"] = (
+            [aurasr_fullpath],
+            set(folder_paths.supported_pt_extensions),
+        )
+    else:
+        existing_paths, existing_exts = folder_paths.folder_names_and_paths["aura-sr"]
+        merged_exts = set(existing_exts) | set(folder_paths.supported_pt_extensions)
+        folder_paths.folder_names_and_paths["aura-sr"] = (list(existing_paths), merged_exts)
 
-    folder_paths.folder_names_and_paths["aura-sr"] = ([aurasr_fullpath], folder_paths.supported_pt_extensions)
-else:
-    aurasr_fullpath = folder_paths.folder_names_and_paths["aura-sr"][0][0]
-    folder_paths.folder_names_and_paths.pop('aura-sr', None)
-    folder_paths.folder_names_and_paths["aura-sr"] = ([aurasr_fullpath], folder_paths.supported_pt_extensions)
 
+_init_aurasr_folder_paths()
 
 
 AuraSRUpscalers = []
 
 
+def _find_json_in_dir(directory: Path, target_stem_lower: str):
+    if not directory.is_dir():
+        return None
+    for entry in directory.iterdir():
+        if entry.is_file() and entry.suffix.lower() == ".json" and entry.stem.lower() == target_stem_lower:
+            return entry
+    return None
+
+
 def get_config(model_path):
-    configs = [f for f in Path(aurasr_fullpath).rglob('*') if f.is_file() and f.name.lower().endswith(".json")]
-    # picking rules by priority (exit immediately when picked):
-    # 0 - if a config file is at the same location of the model AND has the same name (without ext)
-    # 1 - if a config file is at the same location of the model AND is named 'config' (without ext)
-    # 2 - if a config file is at aurasr_fullpath and is named 'config' (without ext)
-    #   -- notify user for potential invalid config.json when case #2
-    rule = 0
-    while (rule < 3):
-        for c in configs: 
-            if rule == 0 and c.parent == Path(model_path).parent and c.stem.lower() == Path(model_path).stem.lower():
-                return json.loads(c.read_text())
-            if rule == 1 and c.parent == Path(model_path).parent and c.stem.lower() == "config":
-                return json.loads(c.read_text())
-            if rule == 2 and str(c.parent) == aurasr_fullpath and c.stem.lower() == "config":
-                print(f"\n[AuraSR-ComfyUI] WARNING:\n\tCould not find a config named 'config.json'/modelname.json for model: '\\{c.parent.name}\\{Path(model_path).parent.name}\\{Path(model_path).name}'")
-                print(f"\tUsing '\\{c.parent.name}\\{c.name}' instead.")
-                print("\tIf this configuration is not intended for this model then it can cause errors or quality loss in the output!!\n")
-                return json.loads(c.read_text())
-        rule += 1
+    if not model_path:
+        return None
+    model_file = Path(model_path)
+    model_dir = model_file.parent
+
+    # 0 - same directory, same stem as model
+    cfg = _find_json_in_dir(model_dir, model_file.stem.lower())
+    if cfg is not None:
+        return json.loads(cfg.read_text(encoding="utf-8"))
+
+    # 1 - same directory, config.json
+    cfg = _find_json_in_dir(model_dir, "config")
+    if cfg is not None:
+        return json.loads(cfg.read_text(encoding="utf-8"))
+
+    # 2 - fallback to config.json at registered aura-sr root directories
+    root_paths = [Path(p) for p in folder_paths.get_folder_paths("aura-sr")]
+    try:
+        resolved_model_dir = model_dir.resolve()
+        root_paths.sort(key=lambda r: 0 if resolved_model_dir.is_relative_to(r.resolve()) else 1)
+    except Exception:
+        pass
+
+    for root in root_paths:
+        cfg = _find_json_in_dir(root, "config")
+        if cfg is not None:
+            print(f"\n[AuraSR-ComfyUI] WARNING:\n\tCould not find a config named 'config.json'/modelname.json for model: '{model_file}'")
+            print(f"\tUsing '{cfg}' instead.")
+            print("\tIf this configuration is not intended for this model then it can cause errors or quality loss in the output!!\n")
+            return json.loads(cfg.read_text(encoding="utf-8"))
     return None
 
 
@@ -93,25 +128,32 @@ class AuraSRUpscaler:
     
     
     def unload(self):
+        had_model = self.aura_sr is not None
         if self.aura_sr is not None:
-            self.aura_sr.upsampler = None  # I don't know if this is the best way to unload a model but it should work
+            self.aura_sr.upsampler = None
         self.aura_sr = None
         self.loaded = False
         self.model_name = ""
         self.upscaling_factor = 4
         self.config = None
         self.device = "cpu"
+        if had_model:
+            model_management.soft_empty_cache()
     
     
     def load(self, model_name, device):
         model_path = folder_paths.get_full_path("aura-sr", model_name)
+        if not model_path:
+            print(f"[AuraSR-ComfyUI] Model '{model_name}' not found in aura-sr model paths.")
+            self.config = None
+            return
         self.config = get_config(model_path)
         if self.config is None:
             return
         
         try:
             self.upscaling_factor = int(self.config["image_size"] / self.config["input_image_size"])
-        except:
+        except Exception:
             print(f"[AuraSR-ComfyUI] Failed to calculate {model_name}'s upscaling factor. Defaulting to 4.")
             self.upscaling_factor = 4
         
@@ -119,6 +161,7 @@ class AuraSRUpscaler:
         
         self.aura_sr = AuraSR(config=self.config, device=device)
         self.aura_sr.upsampler.load_state_dict(checkpoint, strict=True)
+        self.aura_sr.upsampler.eval()
         
         self.loaded = True
         self.model_name = model_name
@@ -141,16 +184,16 @@ class AuraSRUpscaler:
     
     def main(self, model_name, image, mode, reapply_transparency, tile_batch_size, device, offload_to_cpu, transparency_mask=None):
         
-        # set device
+        # set device (directml_enabled was removed in ComfyUI v0.46.0)
         torch_device = model_management.get_torch_device()
-        if model_management.directml_enabled:
+        if getattr(model_management, "directml_enabled", False):
             if device == "default" and not self.device_warned:
                 print("[AuraSR-ComfyUI] Cannot run AuraSR on DirectML device. Using CPU instead (this will be VERY SLOW!)")
                 self.device_warned = True
             device = "cpu"
         else:
             device = torch_device if device == "default" else "cpu"
-            device = device if str(device).lower() != "cpu" else "cpu" # force device to be "cpu" when using CPU in default mode
+            device = device if str(device).lower() != "cpu" else "cpu"
         
         # load/unload model
         class_in_memory = getAuraClassFromMemory(model_name)
@@ -159,12 +202,13 @@ class AuraSRUpscaler:
             if class_in_memory is None:
                 self.unload()
                 self.load(model_name, device)
-                AuraSRUpscalers.append(self)
+                if self.loaded and self not in AuraSRUpscalers:
+                    AuraSRUpscalers.append(self)
             else:
                 self.load_from_memory(class_in_memory, device)
             
             if self.config is None:
-                print("[AuraSR-ComfyUI] Could not find a config/ModelName .json file! Please download it from the model's HF page and place it according to the instructions (https://github.com/GreenLandisaLie/AuraSR-ComfyUI?tab=readme-ov-file#instructions).\nReturning original image.")
+                print("[AuraSR-ComfyUI] Could not find a config/ModelName .json file! Please download it from the model's HF page and place it according to the instructions (https://github.com/vvb7456/AuraSR-ComfyUI?tab=readme-ov-file#instructions).\nReturning original image.")
                 return (image, )
         else:
             if self.device != device:
@@ -177,50 +221,69 @@ class AuraSRUpscaler:
         # iterate through images input
         upscaled_images = []
         reapply_transparency = reapply_transparency if len(image) == 1 else False
-        for tensor_image in image:
-        
-            # prepare input image and resized_alpha
-            input_image, resized_alpha = prepare_input(tensor_image if len(image) != 1 else image, transparency_mask, reapply_transparency, self.upscaling_factor)
+        inference_failed = False
+        check_interrupt = getattr(model_management, "throw_exception_if_processing_interrupted", None)
+        try:
+            for tensor_image in image:
+                if check_interrupt is not None:
+                    check_interrupt()
             
-            # upscale
-            inference_failed = False
-            try:
-                if mode == "4x":
-                    upscaled_image = self.aura_sr.upscale_4x(image=input_image, max_batch_size=tile_batch_size)
-                elif mode == "4x_overlapped_checkboard":
-                    upscaled_image = self.aura_sr.upscale_4x_overlapped(image=input_image, max_batch_size=tile_batch_size, weight_type='checkboard')
-                else:
-                    upscaled_image = self.aura_sr.upscale_4x_overlapped(image=input_image, max_batch_size=tile_batch_size, weight_type='constant') 
-            except:
-                inference_failed = True
-                print("[AuraSR-ComfyUI] Failed to upscale with AuraSR. Returning original image.")
-                upscaled_image = input_image
-            
-            # apply resized_alpha
-            if reapply_transparency and resized_alpha is not None:
+                # prepare input image and resized_alpha
+                input_image, resized_alpha = prepare_input(tensor_image if len(image) != 1 else image, transparency_mask, reapply_transparency, self.upscaling_factor)
+                
+                # upscale
                 try:
-                    upscaled_image = paste_alpha(upscaled_image, resized_alpha)
-                except:
-                    print("[AuraSR-ComfyUI] Failed to apply alpha layer.")
-            
-            # back to tensor and add to list
-            upscaled_images.append(pil2tensor(upscaled_image))
+                    if mode == "4x":
+                        upscaled_image = self.aura_sr.upscale_4x(
+                            image=input_image,
+                            max_batch_size=tile_batch_size,
+                            check_interrupt=check_interrupt,
+                        )
+                    elif mode == "4x_overlapped_checkboard":
+                        upscaled_image = self.aura_sr.upscale_4x_overlapped(
+                            image=input_image,
+                            max_batch_size=tile_batch_size,
+                            weight_type='checkboard',
+                            check_interrupt=check_interrupt,
+                        )
+                    else:
+                        upscaled_image = self.aura_sr.upscale_4x_overlapped(
+                            image=input_image,
+                            max_batch_size=tile_batch_size,
+                            weight_type='constant',
+                            check_interrupt=check_interrupt,
+                        )
+                except Exception:
+                    inference_failed = True
+                    print("[AuraSR-ComfyUI] Failed to upscale with AuraSR. Returning original image.")
+                    traceback.print_exc()
+                    break
+                
+                # apply resized_alpha
+                if reapply_transparency and resized_alpha is not None:
+                    try:
+                        upscaled_image = paste_alpha(upscaled_image, resized_alpha)
+                    except Exception:
+                        print("[AuraSR-ComfyUI] Failed to apply alpha layer.")
+                        traceback.print_exc()
+                
+                # back to tensor and add to list
+                upscaled_images.append(pil2tensor(upscaled_image))
+        finally:
+            if inference_failed:
+                self.unload()
+            elif offload_to_cpu and self.aura_sr is not None and self.aura_sr.upsampler is not None:
+                self.aura_sr.upsampler.to("cpu")
+                self.device = "cpu"
+                if class_in_memory is not None:
+                    class_in_memory.device = "cpu"
+                model_management.soft_empty_cache()
         
+        if inference_failed:
+            return (image, )
         
         # create output tensor from list of tensors
         output = torch.cat(upscaled_images, dim=0)
-        
-        # offload to cpu
-        if offload_to_cpu:
-            self.aura_sr.upsampler.to("cpu")
-            self.device = "cpu"
-            if class_in_memory is not None:
-                class_in_memory.device = "cpu"
-        
-        # force unload when inference fails
-        if inference_failed:
-            self.unload()
-        
         return (output, )
 
 
